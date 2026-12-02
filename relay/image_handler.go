@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"strings"
 
@@ -21,6 +24,77 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/sjson"
 )
+
+// mappedMultipartImageBody changes only model fields in a pass-through form.
+// Read the original storage independently: another channel attempt must still
+// see the client's model, and file payloads and unknown fields stay untouched.
+func mappedMultipartImageBody(c *gin.Context, storage common.BodyStorage, model string) (common.BodyStorage, error) {
+	_, parameters, err := mime.ParseMediaType(c.Request.Header.Get("Content-Type"))
+	if err != nil {
+		return nil, fmt.Errorf("parse image multipart content type: %w", err)
+	}
+	boundary := parameters["boundary"]
+	if boundary == "" {
+		return nil, errors.New("missing image multipart boundary")
+	}
+	source, err := storage.NewReader()
+	if err != nil {
+		return nil, err
+	}
+	defer source.Close()
+	spool := common.NewBodySpool(storage.Size())
+	defer spool.Discard()
+	writer := multipart.NewWriter(spool)
+	// Keep the inbound content type valid across transport and channel retries.
+	if err := writer.SetBoundary(boundary); err != nil {
+		return nil, fmt.Errorf("set image multipart boundary: %w", err)
+	}
+	reader := multipart.NewReader(source, boundary)
+	for {
+		if err := c.Request.Context().Err(); err != nil {
+			return nil, err
+		}
+		part, err := reader.NextRawPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read image multipart part: %w", err)
+		}
+		header := part.Header
+		replace := part.FormName() == "model" && part.FileName() == ""
+		if replace {
+			header = maps.Clone(header)
+			header.Del("Content-Length")
+			header.Del("Content-Transfer-Encoding")
+		}
+		target, err := writer.CreatePart(header)
+		if err != nil {
+			return nil, fmt.Errorf("write image multipart header: %w", err)
+		}
+		if replace {
+			_, err = io.WriteString(target, model)
+			if err == nil {
+				_, err = io.Copy(io.Discard, part)
+			}
+		} else {
+			_, err = io.Copy(target, part)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("copy image multipart part: %w", err)
+		}
+		if err := part.Close(); err != nil {
+			return nil, err
+		}
+	}
+	if err := c.Request.Context().Err(); err != nil {
+		return nil, err
+	}
+	if err := writer.Close(); err != nil {
+		return nil, fmt.Errorf("finish image multipart body: %w", err)
+	}
+	return spool.Finish()
+}
 
 func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
@@ -65,7 +139,21 @@ func ImageHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *type
 		if err != nil {
 			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		}
-		if strings.Contains(c.Request.Header.Get("Content-Type"), "multipart/form-data") {
+		contentType := c.Request.Header.Get("Content-Type")
+		if original := c.GetString("_original_multipart_ct"); original != "" {
+			contentType = original
+		}
+		if strings.Contains(contentType, "multipart/form-data") {
+			// An earlier channel may have rebuilt the form with a new boundary;
+			// pass-through storage still contains the original client body.
+			c.Request.Header.Set("Content-Type", contentType)
+			if info.IsModelMapped && info.UpstreamModelName != "" {
+				storage, err = mappedMultipartImageBody(c, storage, info.UpstreamModelName)
+				if err != nil {
+					return types.NewErrorWithStatusCode(err, types.ErrorCodeConvertRequestFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+				}
+				outboundBody = storage
+			}
 			requestBody = common.NewReplayableBodyReader(storage)
 		} else {
 			jsonData, err = storage.Bytes()
