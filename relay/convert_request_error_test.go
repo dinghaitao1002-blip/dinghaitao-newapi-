@@ -1,10 +1,16 @@
 package relay
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
+	"os"
 	"strings"
 	"testing"
 
@@ -315,4 +321,192 @@ func TestImageHelperKeepsAdaptorClassifiedConvertError(t *testing.T) {
 	assert.Equal(t, types.ErrorCodeInvalidRequest, apiErr.GetErrorCode())
 	assert.True(t, types.IsSkipRetryError(apiErr), "other channels must not be asked to serve the same name")
 	assert.Contains(t, apiErr.Error(), "not served by the alibaba task plugin")
+}
+
+// Pass-through must retain provider extensions and file bytes while applying
+// the selected channel's model mapping, including a retry on another channel.
+func TestImageMultipartPassThroughModelMapping(t *testing.T) {
+	service.InitHttpClient()
+	settings := model_setting.GetGlobalSettings()
+	oldGlobal, oldDisk := settings.PassThroughRequestEnabled, common.GetDiskCacheConfig()
+	t.Cleanup(func() {
+		settings.PassThroughRequestEnabled = oldGlobal
+		common.SetDiskCacheConfig(oldDisk)
+	})
+	type partData struct {
+		header textproto.MIMEHeader
+		body   []byte
+	}
+	parts := []partData{
+		{header: textproto.MIMEHeader{"Content-Disposition": {`form-data; name="model"`}, "Content-Transfer-Encoding": {"quoted-printable"}, "Content-Length": {"15"}}, body: []byte("gpt-image-1k-th")},
+		{header: textproto.MIMEHeader{"Content-Disposition": {`form-data; name="prompt"`}}, body: []byte("edit the supplied reference")},
+		{header: textproto.MIMEHeader{"Content-Disposition": {`form-data; name="model"`}}, body: []byte("second-client-alias")},
+		{header: textproto.MIMEHeader{"Content-Disposition": {`form-data; name="model"; filename=""`}}, body: []byte("empty-filename-client-alias")},
+		{header: textproto.MIMEHeader{"Content-Disposition": {`form-data; name="n"`}}, body: []byte("1")},
+		{header: textproto.MIMEHeader{"Content-Disposition": {`form-data; name="output_format"`}}, body: []byte("gif")},
+		{header: textproto.MIMEHeader{"Content-Disposition": {`form-data; name="frame_count"`}}, body: []byte("4")},
+		{header: textproto.MIMEHeader{"Content-Disposition": {`form-data; name="frame_duration_ms"`}}, body: []byte("120")},
+		{header: textproto.MIMEHeader{"Content-Disposition": {`form-data; name="metadata"`}}, body: []byte(`{"enabled":false,"amount":0}`)},
+		{header: textproto.MIMEHeader{"Content-Disposition": {`form-data; name="tag"`}}, body: []byte("first")},
+		{header: textproto.MIMEHeader{"Content-Disposition": {`form-data; name="tag"`}}, body: []byte("second")},
+		{header: textproto.MIMEHeader{"Content-Disposition": {`form-data; name="image[]"; filename="one.png"`}, "Content-Type": {"image/png"}, "X-File-Metadata": {"first"}}, body: []byte{0x89, 'P', 'N', 'G', 0, 0xff, '\r', '\n'}},
+		{header: textproto.MIMEHeader{"Content-Disposition": {`form-data; name="image[]"; filename="two.png"`}, "Content-Type": {"image/png"}, "Content-Transfer-Encoding": {"quoted-printable"}}, body: []byte("raw=3Dbytes=0A")},
+		{header: textproto.MIMEHeader{"Content-Disposition": {`form-data; name="model"; filename="reference.bin"`}, "Content-Type": {"application/octet-stream"}}, body: []byte("this model-named file must not change")},
+	}
+	var input bytes.Buffer
+	writer := multipart.NewWriter(&input)
+	require.NoError(t, writer.SetBoundary("image-mapping-test-boundary"))
+	for _, part := range parts {
+		out, err := writer.CreatePart(part.header)
+		require.NoError(t, err)
+		_, err = out.Write(part.body)
+		require.NoError(t, err)
+	}
+	require.NoError(t, writer.Close())
+	original := bytes.Clone(input.Bytes())
+	contentType := writer.FormDataContentType()
+
+	for _, tc := range []struct {
+		name         string
+		disk, global bool
+	}{
+		{name: "channel pass-through in memory"},
+		{name: "global pass-through with disk spool", disk: true, global: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cacheDir := t.TempDir()
+			common.SetDiskCacheConfig(common.DiskCacheConfig{Enabled: tc.disk, ThresholdMB: 0, MaxSizeMB: 64, Path: cacheDir})
+			settings.PassThroughRequestEnabled = tc.global
+			type submission struct {
+				body        []byte
+				contentType string
+				length      int64
+			}
+			received := make(chan submission, 3)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err == nil {
+					received <- submission{body: body, contentType: r.Header.Get("Content-Type"), length: r.ContentLength}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = io.WriteString(w, `{"error":{"message":"retry fixture","type":"upstream_error"}}`)
+			}))
+			t.Cleanup(upstream.Close)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", bytes.NewReader(original))
+			c.Request.Header.Set("Content-Type", contentType)
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-image-1k-th")
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: !tc.global})
+			request, err := helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesEdits)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				common.CleanupBodyStorage(c)
+				if c.Request.MultipartForm != nil {
+					require.NoError(t, c.Request.MultipartForm.RemoveAll())
+				}
+			})
+			info := &relaycommon.RelayInfo{Request: request, OriginModelName: "gpt-image-1k-th", RelayMode: relayconstant.RelayModeImagesEdits,
+				RequestURLPath: c.Request.URL.Path,
+				PriceData:      hosttypes.PriceData{UsePrice: true, ModelPrice: 0.04, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+			}
+			for attempt, mapped := range []string{"gpt-image-2", "gpt-image-2.6", ""} {
+				if mapped == "" {
+					c.Set("model_mapping", "{}")
+				} else {
+					c.Set("model_mapping", fmt.Sprintf(`{"gpt-image-1k-th":%q}`, mapped))
+				}
+				// A non-pass-through channel rebuilds the form before a retry.
+				c.Request.Header.Set("Content-Type", "multipart/form-data; boundary=previous-channel-boundary")
+				if attempt == 1 {
+					c.Request.Header.Set("Content-Type", "application/json")
+				}
+				info.Billing = &imageReservation{held: 20000, limit: 500000}
+				apiErr := ImageHelper(c, info)
+				require.NotNil(t, apiErr)
+				require.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+				require.Len(t, received, 1)
+				got := <-received
+				assert.Equal(t, contentType, got.contentType, "the boundary remains valid for retries")
+				assert.EqualValues(t, len(got.body), got.length)
+				if mapped == "" {
+					assert.Equal(t, original, got.body, "unmapped pass-through is byte-for-byte unchanged")
+				}
+				_, params, err := mime.ParseMediaType(got.contentType)
+				require.NoError(t, err)
+				reader := multipart.NewReader(bytes.NewReader(got.body), params["boundary"])
+				for _, expected := range parts {
+					part, err := reader.NextRawPart()
+					require.NoError(t, err)
+					data, err := io.ReadAll(part)
+					require.NoError(t, err)
+					wantHeader := expected.header
+					if mapped != "" && part.FormName() == "model" && part.FileName() == "" {
+						assert.Equal(t, mapped, string(data))
+						wantHeader = textproto.MIMEHeader(http.Header(wantHeader).Clone())
+						wantHeader.Del("Content-Length")
+						wantHeader.Del("Content-Transfer-Encoding")
+					} else {
+						assert.Equal(t, expected.body, data, "file and extension payloads must not change")
+					}
+					assert.Equal(t, wantHeader, part.Header)
+				}
+				_, err = reader.NextRawPart()
+				require.ErrorIs(t, err, io.EOF)
+				storage, err := common.GetBodyStorage(c)
+				require.NoError(t, err)
+				raw, err := storage.Bytes()
+				require.NoError(t, err)
+				assert.Equal(t, original, raw, "a retry must read the original client body")
+			}
+			common.CleanupBodyStorage(c)
+			if tc.disk {
+				entries, err := os.ReadDir(common.GetDiskCacheDir())
+				require.NoError(t, err)
+				assert.Empty(t, entries, "all rebuilt outbound spools must be closed")
+			}
+		})
+	}
+}
+
+func TestImageMultipartMappingRejectsInvalidBodyBeforeSubmission(t *testing.T) {
+	service.InitHttpClient()
+	for _, tc := range []struct {
+		name, contentType, body string
+		n                       uint
+	}{
+		{name: "missing boundary", contentType: "multipart/form-data", body: "not a multipart form", n: 1},
+		{name: "truncated file", contentType: "multipart/form-data; boundary=fixture", body: "--fixture\r\nContent-Disposition: form-data; name=\"image\"; filename=\"input.png\"\r\n\r\ntruncated", n: 1},
+		{name: "oversized count", contentType: "multipart/form-data; boundary=fixture", body: "--fixture--\r\n", n: dto.MaxImageN + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			submitted := false
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				submitted = true
+				w.WriteHeader(http.StatusBadGateway)
+			}))
+			t.Cleanup(upstream.Close)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/edits", strings.NewReader(tc.body))
+			c.Request.Header.Set("Content-Type", tc.contentType)
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-image-1k-th")
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: true})
+			c.Set("model_mapping", `{"gpt-image-1k-th":"gpt-image-2"}`)
+			request := &dto.ImageRequest{Model: "gpt-image-1k-th", N: common.GetPointer(tc.n)}
+			info := &relaycommon.RelayInfo{Request: request, OriginModelName: request.Model, RelayMode: relayconstant.RelayModeImagesEdits,
+				RequestURLPath: c.Request.URL.Path, Billing: &imageReservation{held: 20000, limit: 500000},
+				PriceData: hosttypes.PriceData{UsePrice: true, ModelPrice: 0.04, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+			}
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			apiErr := ImageHelper(c, info)
+			require.NotNil(t, apiErr)
+			assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+			assert.True(t, types.IsSkipRetryError(apiErr))
+			assert.False(t, submitted)
+		})
+	}
 }
