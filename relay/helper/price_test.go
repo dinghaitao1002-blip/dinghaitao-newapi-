@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -19,8 +20,10 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestModelPriceHelperTieredUsesPreloadedRequestInput(t *testing.T) {
@@ -69,6 +72,178 @@ func TestModelPriceHelperTieredUsesPreloadedRequestInput(t *testing.T) {
 	require.Equal(t, "stream", info.TieredBillingSnapshot.EstimatedTier)
 	require.Equal(t, billing_setting.BillingModeTieredExpr, info.TieredBillingSnapshot.BillingMode)
 	require.Equal(t, common.QuotaPerUnit, info.TieredBillingSnapshot.QuotaPerUnit)
+}
+
+func TestGroupModelPricingReservesAndSettlesFrozenExpressions(t *testing.T) {
+	saved := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		saved[key] = value
+		return nil
+	}))
+	savedPrices := ratio_setting.ModelPrice2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+	})
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"group-priced-model":0.8}`))
+	for _, tc := range []struct {
+		name, unit, expression string
+		requestImage           bool
+		actualImages           int64
+		usage                  *dto.Usage
+		claude                 bool
+		wantReserve, wantFinal int
+	}{
+		{name: "request price charges once", unit: "request", expression: `tier("group_model", fixed(0.03))`, wantReserve: 22500, wantFinal: 22500},
+		{name: "request price does not acquire an image multiplier", unit: "request", expression: `tier("group_model", fixed(0.03))`, requestImage: true, wantReserve: 22500, wantFinal: 22500},
+		{name: "image price settles actual payload count", unit: "image", expression: `tier("group_model", fixed(0.02)) * image_count`, requestImage: true, actualImages: 1, wantReserve: 30000, wantFinal: 15000},
+		{name: "token prices settle actual input and output", unit: "token", expression: `tier("group_model", p * 2 + c * 8)`, wantReserve: 1500, wantFinal: 3600},
+		{name: "token price includes OpenAI cache image and audio totals", unit: "token", expression: `tier("group_model", p * 2 + c * 8)`, wantReserve: 1500, wantFinal: 3600, usage: &dto.Usage{
+			PromptTokens: 2000, CompletionTokens: 100, TotalTokens: 2100,
+			PromptTokensDetails:    dto.InputTokenDetails{CachedTokens: 600, ImageTokens: 500, AudioTokens: 100},
+			CompletionTokenDetails: dto.OutputTokenDetails{ImageTokens: 20, AudioTokens: 40},
+		}},
+		{name: "token price adds independent Claude cache reads and writes", unit: "token", expression: `tier("group_model", p * 2 + c * 8)`, claude: true, wantReserve: 1500, wantFinal: 3600, usage: &dto.Usage{
+			PromptTokens: 1000, CompletionTokens: 100, UsageSemantic: "anthropic",
+			PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 600, CachedCreationTokens: 400},
+		}},
+		{name: "token price retains existing long Claude cache write weighting", unit: "token", expression: `tier("group_model", p * 2 + c * 8)`, claude: true, wantReserve: 1500, wantFinal: 3690, usage: &dto.Usage{
+			PromptTokens: 1000, CompletionTokens: 100, UsageSemantic: "anthropic",
+			PromptTokensDetails:         dto.InputTokenDetails{CachedTokens: 600, CachedCreationTokens: 400},
+			ClaudeCacheCreation5mTokens: 300, ClaudeCacheCreation1hTokens: 100,
+		}},
+		{name: "explicit zero does not fall back to public price", unit: "request", expression: `tier("group_model", fixed(0))`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules, err := common.Marshal(map[string]map[string]billing_setting.GroupModelPricingRule{"selected": {
+				"group-priced-model": {Enabled: true, Unit: tc.unit, Expression: tc.expression},
+			}})
+			require.NoError(t, err)
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+				billing_setting.GroupModelPricingOption: string(rules),
+				"group_ratio_setting.group_ratio":       `{"selected":1.5}`,
+				"billing_setting.billing_mode":          `{}`,
+				"billing_setting.billing_expr":          `{}`,
+				"quota_setting.pre_consume_multiplier":  "1",
+			}))
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			ctx.Set("auto_group", "selected")
+			info := &relaycommon.RelayInfo{OriginModelName: "group-priced-model", UserGroup: "default", UsingGroup: "auto", BillingRequestInput: &billingexpr.RequestInput{}}
+			meta := &types.TokenCountMeta{}
+			if tc.requestImage {
+				info.Request = &dto.ImageRequest{Model: "group-priced-model", N: common.GetPointer(uint(2))}
+				meta = info.Request.GetTokenCountMeta()
+			}
+			price, err := ModelPriceHelper(ctx, info, 1000, meta)
+			require.NoError(t, err)
+			require.NotNil(t, info.TieredBillingSnapshot)
+			assert.Equal(t, "selected", info.UsingGroup)
+			assert.True(t, ctx.GetBool("group_model_pricing_applied"))
+			assert.Equal(t, tc.wantReserve, price.QuotaToPreConsume)
+			assert.Equal(t, 1.5, info.TieredBillingSnapshot.GroupRatio)
+			if tc.actualImages > 0 {
+				info.UpdateImageCount(tc.actualImages)
+			}
+			// Editing the scoped configuration does not reprice an in-flight request.
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{billing_setting.GroupModelPricingOption: `{}`}))
+			params := billingexpr.TokenParams{P: 2000, C: 100, Len: 2000}
+			if tc.usage != nil {
+				params = service.BuildTieredTokenParams(tc.usage, tc.claude, billingexpr.UsedVars(tc.expression))
+			}
+			used, quota, settled := service.TryTieredSettle(info, params)
+			require.True(t, used)
+			require.NotNil(t, settled)
+			assert.Equal(t, tc.wantFinal, quota)
+			assert.Equal(t, tc.expression, info.TieredBillingSnapshot.ExprString)
+		})
+	}
+}
+
+func TestForcedGroupPricePreservesNativeGeminiAndPerCallUnits(t *testing.T) {
+	oldDB := model.DB
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	pool.SetMaxOpenConns(1)
+	model.DB = db
+	saved := config.GlobalConfig.ExportAllConfigs()
+	savedPrices := ratio_setting.ModelPrice2JSONString()
+	t.Cleanup(func() {
+		model.DB = oldDB
+		require.NoError(t, pool.Close())
+		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+	})
+	require.NoError(t, db.AutoMigrate(&model.UserModelPrice{}))
+	const modelName = "gemini-3-pro-image-preview"
+	const group = "香蕉提升成本分组"
+	require.NoError(t, model.UpsertUserModelPrice(615, modelName, 0.045, true))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"gemini-3-pro-image-preview":0.08}`))
+	for _, tc := range []struct {
+		name, selected, unit, expression  string
+		forced, disabled, noRule, perCall bool
+		wantQuota                         int
+		wantTier                          string
+	}{
+		{name: "native Gemini forced group image price wins private scalar", forced: true, unit: "image", expression: `tier("group_model", fixed(0.06)) * image_count`, wantQuota: 30000, wantTier: "group_model"},
+		{name: "flag off preserves native Gemini private price", unit: "image", expression: `tier("group_model", fixed(0.06)) * image_count`, wantQuota: 22500, wantTier: "user_private"},
+		{name: "other group retains native Gemini private price", selected: "other", forced: true, unit: "image", expression: `tier("group_model", fixed(0.06)) * image_count`, wantQuota: 22500, wantTier: "user_private"},
+		{name: "forced flag does not affect models with disabled group price", forced: true, disabled: true, unit: "image", expression: `tier("group_model", fixed(0.06)) * image_count`, wantQuota: 22500},
+		{name: "forced flag does not affect models without group price", forced: true, noRule: true, unit: "image", expression: `tier("group_model", fixed(0.06)) * image_count`, wantQuota: 22500},
+		{name: "forced native Gemini explicit zero stays free", forced: true, unit: "image", expression: `tier("group_model", fixed(0)) * image_count`, wantTier: "group_model"},
+		{name: "forced group token price retains token units", forced: true, unit: "token", expression: `tier("group_model", p * 2 + c * 8)`, wantQuota: 1000, wantTier: "group_model"},
+		{name: "per call forced group request price wins private", forced: true, perCall: true, unit: "request", expression: `tier("group_model", fixed(0.06))`, wantQuota: 30000},
+		{name: "per call flag off preserves private", perCall: true, unit: "request", expression: `tier("group_model", fixed(0.06))`, wantQuota: 22500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := map[string]map[string]billing_setting.GroupModelPricingRule{}
+			if !tc.noRule {
+				for _, selected := range []string{group, "other"} {
+					rules[selected] = map[string]billing_setting.GroupModelPricingRule{modelName: {Unit: tc.unit, Expression: tc.expression, Enabled: !tc.disabled}}
+				}
+			}
+			encoded, err := common.Marshal(rules)
+			require.NoError(t, err)
+			force, err := common.Marshal(map[string]bool{group: tc.forced})
+			require.NoError(t, err)
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+				billing_setting.GroupModelPricingOption: string(encoded), billing_setting.GroupModelPricingForceOption: string(force),
+				"billing_setting.billing_mode": `{}`, "billing_setting.billing_expr": `{}`,
+				"group_ratio_setting.group_ratio":       `{"香蕉提升成本分组":1,"other":1}`,
+				"group_ratio_setting.group_group_ratio": `{}`, "quota_setting.pre_consume_multiplier": "1",
+			}))
+			selected := group
+			if tc.selected != "" {
+				selected = tc.selected
+			}
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/"+modelName+":generateContent", nil)
+			ctx.Set("auto_group", selected)
+			info := &relaycommon.RelayInfo{UserId: 615, OriginModelName: modelName, UserGroup: "default", UsingGroup: "default", Request: &dto.GeminiChatRequest{}, BillingRequestInput: &billingexpr.RequestInput{Body: []byte(`{}`)}}
+			if tc.perCall {
+				price, err := ModelPriceHelperPerCall(ctx, info)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantQuota, price.QuotaToPreConsume)
+				return
+			}
+			price, err := ModelPriceHelper(ctx, info, 1000, &types.TokenCountMeta{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantQuota, price.QuotaToPreConsume)
+			if tc.wantTier == "" {
+				require.Nil(t, info.TieredBillingSnapshot)
+				return
+			}
+			require.NotNil(t, info.TieredBillingSnapshot)
+			assert.Equal(t, tc.wantTier, info.TieredBillingSnapshot.EstimatedTier)
+			// A subsequent policy toggle never reprices an accepted request.
+			require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{billing_setting.GroupModelPricingForceOption: `{}`}))
+			used, quota, _ := service.TryTieredSettle(info, billingexpr.TokenParams{P: 1000, Len: 1000})
+			assert.True(t, used)
+			assert.Equal(t, tc.wantQuota, quota)
+		})
+	}
 }
 
 func TestFixedPricePreConsumeAndRealtimeRejection(t *testing.T) {

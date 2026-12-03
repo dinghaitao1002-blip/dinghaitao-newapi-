@@ -207,6 +207,43 @@ test.each([
 })
 
 test.each([
+  { path: 'ordinary', isTask: false, count: 1, expected: '0.002' },
+  { path: 'ordinary', isTask: false, count: 3, expected: '0.006' },
+  { path: 'task', isTask: true, count: 1, expected: '0.002' },
+  { path: 'task', isTask: true, count: 3, expected: '0.006' },
+])(
+  '$path private image price shows the recorded total for $count images',
+  ({ isTask, count, expected }) => {
+    useSystemConfigStore.getState().setConfig({
+      currency: {
+        ...DEFAULT_CURRENCY_CONFIG,
+        quotaDisplayType: 'CUSTOM',
+        customCurrencySymbol: '&',
+        customCurrencyExchangeRate: 1,
+      },
+    })
+    const preview = renderPreview(
+      {
+        billing_mode: 'tiered_expr',
+        matched_tier: 'user_private',
+        expr_b64: btoa(
+          isTask
+            ? 'tier("user_private", u("image_count") * 0.002)'
+            : 'tier("user_private", fixed(0.002)) * image_count'
+        ),
+        is_task: isTask,
+        ...(isTask
+          ? { usage_facts: { image_count: count } }
+          : { image_count: count }),
+      },
+      false
+    )
+    expect(preview).toHaveTextContent(`Per-call · & ${expected}`)
+    expect(preview).not.toHaveTextContent('user_private')
+  }
+)
+
+test.each([
   {
     tier: 'standard',
     billingUnit: 'token' as const,

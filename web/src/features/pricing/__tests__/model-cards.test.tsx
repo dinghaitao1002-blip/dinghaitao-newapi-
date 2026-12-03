@@ -120,6 +120,48 @@ describe('model cards', () => {
     expect(screen.getByText('$0.01')).toBeVisible()
     expect(screen.queryByText('/ 1M')).not.toBeInTheDocument()
   })
+  it.each([false, true])(
+    'shows the catalog private image price for task provider=%s',
+    (hasTaskProvider) => {
+      useSystemConfigStore.getState().setConfig({
+        currency: {
+          ...DEFAULT_CURRENCY_CONFIG,
+          quotaDisplayType: 'CUSTOM',
+          customCurrencySymbol: '&',
+          customCurrencyExchangeRate: 1,
+        },
+      })
+      const model = pricingModel({
+        model_name: 'gpt-image-2.6',
+        model_price: 0.002,
+        billing_mode: 'tiered_expr',
+        billing_expr: 'tier("user_private", fixed(0.002)) * image_count',
+        image_quality_pricing_enabled: false,
+        billing_plugin_variants: hasTaskProvider
+          ? [
+              {
+                plugin_key: 'chatgpt2api',
+                plugin_name: 'ChatGPT2API',
+                billing_mode: 'tiered_expr',
+                billing_expr: 'tier("user_private", u("image_count") * 0.002)',
+                billing_usage_schema: {
+                  image_count: { type: 'number', unit: 'count' },
+                },
+              },
+            ]
+          : [],
+      })
+      render(
+        <ModelCard model={model} onClick={vi.fn()} selectedGroup='default' />
+      )
+      const pricing = screen.getByRole('group', { name: 'Pricing' })
+      expect(within(pricing).getByText('& 0.002')).toBeVisible()
+      expect(within(pricing).queryByText('按品质收费')).not.toBeInTheDocument()
+      expect(
+        within(pricing).queryByText(/user_private/)
+      ).not.toBeInTheDocument()
+    }
+  )
   it('updates the current time tier at a minute boundary and after returning to the page', () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-09-07T08:59:59+08:00'))

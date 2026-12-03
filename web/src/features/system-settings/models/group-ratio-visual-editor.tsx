@@ -28,6 +28,7 @@ import {
 import { Reorder } from 'motion/react'
 import {
   useState,
+  useRef,
   useMemo,
   useEffect,
   useCallback,
@@ -83,6 +84,11 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 
 import { safeJsonParse } from '../utils/json-parser'
+import {
+  parseGroupModelPrices,
+  parseGroupModelPricingForce,
+} from './group-model-pricing'
+import { GroupModelPricingDialog } from './group-model-pricing-dialog'
 import { GroupSpecialUsableRulesEditor } from './group-special-usable-editor'
 
 export type GroupSettingsSection =
@@ -102,6 +108,8 @@ type GroupRatioVisualEditorProps = {
   autoGroups: string
   maxTokenAutoGroupsField: ReactNode
   groupSpecialUsableGroup: string
+  groupModelPricing?: string
+  groupModelPricingForce?: string
   onChange: (field: string, value: string) => void
 }
 
@@ -277,6 +285,8 @@ export const GroupRatioVisualEditor = memo(function GroupRatioVisualEditor({
   autoGroups,
   maxTokenAutoGroupsField,
   groupSpecialUsableGroup,
+  groupModelPricing,
+  groupModelPricingForce,
   onChange,
 }: GroupRatioVisualEditorProps) {
   const { t, i18n } = useTranslation()
@@ -372,6 +382,8 @@ export const GroupRatioVisualEditor = memo(function GroupRatioVisualEditor({
           topupGroupRatio={topupGroupRatio}
           onChange={onChange}
           onShowDetail={setDetailGroup}
+          groupModelPricing={groupModelPricing ?? '{}'}
+          groupModelPricingForce={groupModelPricingForce ?? '{}'}
         />
       </TabsContent>
       <TabsContent value='overrides' keepMounted>
@@ -477,6 +489,8 @@ type GroupPricingTableProps = {
   topupGroupRatio: string
   onChange: (field: string, value: string) => void
   onShowDetail: (name: string) => void
+  groupModelPricing: string
+  groupModelPricingForce: string
 }
 
 function GroupPricingTable({
@@ -485,12 +499,24 @@ function GroupPricingTable({
   topupGroupRatio,
   onChange,
   onShowDetail,
+  groupModelPricing,
+  groupModelPricingForce,
 }: GroupPricingTableProps) {
   const { t } = useTranslation()
   const [search, setSearch] = useState('')
+  const [pricingGroup, setPricingGroup] = useState<string | null>(null)
+  const modelPrices = useMemo(
+    () => parseGroupModelPrices(groupModelPricing),
+    [groupModelPricing]
+  )
+  const forceGroupPrices = useMemo(
+    () => parseGroupModelPricingForce(groupModelPricingForce),
+    [groupModelPricingForce]
+  )
   const [rows, setRows] = useState<GroupPricingRow[]>(() =>
     buildGroupPricingRows(groupRatio, userUsableGroups, topupGroupRatio)
   )
+  const pricingNames = useRef(new Map(rows.map((row) => [row._id, row.name])))
 
   useEffect(() => {
     const incomingSignature = sourceGroupPricingSignature(
@@ -527,11 +553,42 @@ function GroupPricingTable({
       field: Exclude<keyof GroupPricingRow, '_id'>,
       value: string | number | boolean
     ) => {
+      const row = rows.find((item) => item._id === id)
+      const oldName = pricingNames.current.get(id) ?? row?.name.trim()
+      if (oldName) pricingNames.current.set(id, oldName)
+      const name = String(value).trim()
+      if (
+        field === 'name' &&
+        oldName &&
+        name &&
+        name !== oldName &&
+        !rows.some((item) => item._id !== id && item.name.trim() === name) &&
+        modelPrices !== null &&
+        forceGroupPrices !== null &&
+        !Object.hasOwn(modelPrices, name) &&
+        !Object.hasOwn(forceGroupPrices, name)
+      ) {
+        const nextPrices = { ...modelPrices }
+        const nextForce = { ...forceGroupPrices }
+        if (Object.hasOwn(nextPrices, oldName)) {
+          nextPrices[name] = nextPrices[oldName]
+          delete nextPrices[oldName]
+          onChange('GroupModelPricing', JSON.stringify(nextPrices, null, 2))
+        }
+        if (Object.hasOwn(nextForce, oldName)) {
+          nextForce[name] = nextForce[oldName]
+          delete nextForce[oldName]
+          onChange('GroupModelPricingForce', JSON.stringify(nextForce, null, 2))
+        }
+        pricingNames.current.set(id, name)
+      }
       emitRows(
-        rows.map((row) => (row._id === id ? { ...row, [field]: value } : row))
+        rows.map((item) =>
+          item._id === id ? { ...item, [field]: value } : item
+        )
       )
     },
-    [emitRows, rows]
+    [emitRows, rows, modelPrices, forceGroupPrices, onChange]
   )
 
   const addRow = useCallback(() => {
@@ -558,9 +615,28 @@ function GroupPricingTable({
 
   const removeRow = useCallback(
     (id: string) => {
+      const name =
+        pricingNames.current.get(id) ??
+        rows.find((row) => row._id === id)?.name.trim()
+      if (
+        name &&
+        !rows.some((row) => row._id !== id && row.name.trim() === name)
+      ) {
+        if (modelPrices && Object.hasOwn(modelPrices, name)) {
+          const next = { ...modelPrices }
+          delete next[name]
+          onChange('GroupModelPricing', JSON.stringify(next, null, 2))
+        }
+        if (forceGroupPrices && Object.hasOwn(forceGroupPrices, name)) {
+          const next = { ...forceGroupPrices }
+          delete next[name]
+          onChange('GroupModelPricingForce', JSON.stringify(next, null, 2))
+        }
+      }
+      pricingNames.current.delete(id)
       emitRows(rows.filter((row) => row._id !== id))
     },
-    [emitRows, rows]
+    [emitRows, rows, modelPrices, forceGroupPrices, onChange]
   )
 
   const duplicateNames = useMemo(() => {
@@ -602,6 +678,45 @@ function GroupPricingTable({
         </div>
       </CardHeader>
       <CardContent>
+        {modelPrices === null && (
+          <p role='alert' className='text-destructive mb-3 text-sm'>
+            {t(
+              'Group model prices contain invalid rules. Correct the JSON before editing model prices.'
+            )}
+          </p>
+        )}
+        {forceGroupPrices === null && (
+          <p role='alert' className='text-destructive mb-3 text-sm'>
+            {t(
+              'Group price priority must be a JSON object mapping group names to true or false.'
+            )}
+          </p>
+        )}
+        {pricingGroup !== null &&
+          modelPrices !== null &&
+          forceGroupPrices !== null && (
+            <GroupModelPricingDialog
+              key={pricingGroup}
+              group={pricingGroup}
+              prices={modelPrices[pricingGroup] ?? {}}
+              forceGroupPrice={forceGroupPrices[pricingGroup] ?? false}
+              onClose={() => setPricingGroup(null)}
+              onApply={(prices, forceGroupPrice) => {
+                const next = { ...modelPrices }
+                if (Object.keys(prices).length) next[pricingGroup] = prices
+                else delete next[pricingGroup]
+                onChange('GroupModelPricing', JSON.stringify(next, null, 2))
+                const nextForce = { ...forceGroupPrices }
+                if (forceGroupPrice) nextForce[pricingGroup] = true
+                else delete nextForce[pricingGroup]
+                onChange(
+                  'GroupModelPricingForce',
+                  JSON.stringify(nextForce, null, 2)
+                )
+                setPricingGroup(null)
+              }}
+            />
+          )}
         <div className='flex min-w-0 flex-col gap-4'>
           <InputGroup className='max-w-sm'>
             <InputGroupAddon>
@@ -746,6 +861,23 @@ function GroupPricingTable({
                 cellClassName: 'text-right',
                 cell: (row) => (
                   <div className='flex justify-end gap-1'>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      onClick={() => setPricingGroup(row.name.trim())}
+                      disabled={
+                        !row.name.trim() ||
+                        modelPrices === null ||
+                        forceGroupPrices === null ||
+                        duplicateNames.includes(row.name.trim())
+                      }
+                      aria-label={t('Model prices for {{group}}', {
+                        group: row.name.trim(),
+                      })}
+                    >
+                      {t('Model prices')}
+                    </Button>
                     <Button
                       variant='ghost'
                       size='sm'

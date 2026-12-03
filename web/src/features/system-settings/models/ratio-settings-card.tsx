@@ -42,6 +42,10 @@ import { SettingsPageTitleStatusPortal } from '../components/settings-page-conte
 import { SettingsSection } from '../components/settings-section'
 import { useUpdateOption } from '../hooks/use-update-option'
 import { positiveIntegerSchema } from '../utils/numeric-field'
+import {
+  parseGroupModelPrices,
+  parseGroupModelPricingForce,
+} from './group-model-pricing'
 import { GroupRatioForm } from './group-ratio-form'
 import { ModelRatioForm } from './model-ratio-form'
 import { ToolPriceSettings } from './tool-price-settings'
@@ -133,6 +137,24 @@ const createModelSchema = (t: Translate) =>
 const createGroupSchema = (t: Translate) =>
   z.object({
     GroupRatio: createJsonStringField(t),
+    GroupModelPricingForce: z
+      .string()
+      .optional()
+      .refine(
+        (value) => parseGroupModelPricingForce(value) !== null,
+        t(
+          'Group price priority must be a JSON object mapping group names to true or false.'
+        )
+      ),
+    GroupModelPricing: z
+      .string()
+      .optional()
+      .refine(
+        (value) => parseGroupModelPrices(value) !== null,
+        t(
+          'Group model prices contain invalid rules. Correct the JSON before editing model prices.'
+        )
+      ),
     TopupGroupRatio: createJsonStringField(t),
     UserUsableGroups: createJsonStringField(t),
     GroupGroupRatio: createJsonStringField(t),
@@ -243,6 +265,12 @@ export function RatioSettingsCard({
 
   const groupNormalizedDefaults = useRef({
     GroupRatio: normalizeJsonString(groupDefaults.GroupRatio),
+    GroupModelPricing: normalizeJsonString(
+      groupDefaults.GroupModelPricing ?? '{}'
+    ),
+    GroupModelPricingForce: normalizeJsonString(
+      groupDefaults.GroupModelPricingForce ?? '{}'
+    ),
     TopupGroupRatio: normalizeJsonString(groupDefaults.TopupGroupRatio),
     UserUsableGroups: normalizeJsonString(groupDefaults.UserUsableGroups),
     GroupGroupRatio: normalizeJsonString(groupDefaults.GroupGroupRatio),
@@ -283,6 +311,12 @@ export function RatioSettingsCard({
     defaultValues: {
       ...groupDefaults,
       GroupRatio: formatJsonForTextarea(groupDefaults.GroupRatio),
+      GroupModelPricing: formatJsonForTextarea(
+        groupDefaults.GroupModelPricing ?? '{}'
+      ),
+      GroupModelPricingForce: formatJsonForTextarea(
+        groupDefaults.GroupModelPricingForce ?? '{}'
+      ),
       TopupGroupRatio: formatJsonForTextarea(groupDefaults.TopupGroupRatio),
       UserUsableGroups: formatJsonForTextarea(groupDefaults.UserUsableGroups),
       GroupGroupRatio: formatJsonForTextarea(groupDefaults.GroupGroupRatio),
@@ -333,6 +367,12 @@ export function RatioSettingsCard({
   useEffect(() => {
     groupNormalizedDefaults.current = {
       GroupRatio: normalizeJsonString(groupDefaults.GroupRatio),
+      GroupModelPricing: normalizeJsonString(
+        groupDefaults.GroupModelPricing ?? '{}'
+      ),
+      GroupModelPricingForce: normalizeJsonString(
+        groupDefaults.GroupModelPricingForce ?? '{}'
+      ),
       TopupGroupRatio: normalizeJsonString(groupDefaults.TopupGroupRatio),
       UserUsableGroups: normalizeJsonString(groupDefaults.UserUsableGroups),
       GroupGroupRatio: normalizeJsonString(groupDefaults.GroupGroupRatio),
@@ -347,6 +387,12 @@ export function RatioSettingsCard({
     groupForm.reset({
       ...groupDefaults,
       GroupRatio: formatJsonForTextarea(groupDefaults.GroupRatio),
+      GroupModelPricing: formatJsonForTextarea(
+        groupDefaults.GroupModelPricing ?? '{}'
+      ),
+      GroupModelPricingForce: formatJsonForTextarea(
+        groupDefaults.GroupModelPricingForce ?? '{}'
+      ),
       TopupGroupRatio: formatJsonForTextarea(groupDefaults.TopupGroupRatio),
       UserUsableGroups: formatJsonForTextarea(groupDefaults.UserUsableGroups),
       GroupGroupRatio: formatJsonForTextarea(groupDefaults.GroupGroupRatio),
@@ -411,6 +457,12 @@ export function RatioSettingsCard({
     async (values: GroupFormValues) => {
       const normalized = {
         GroupRatio: normalizeJsonString(values.GroupRatio),
+        GroupModelPricing: normalizeJsonString(
+          values.GroupModelPricing ?? '{}'
+        ),
+        GroupModelPricingForce: normalizeJsonString(
+          values.GroupModelPricingForce ?? '{}'
+        ),
         TopupGroupRatio: normalizeJsonString(values.TopupGroupRatio),
         UserUsableGroups: normalizeJsonString(values.UserUsableGroups),
         GroupGroupRatio: normalizeJsonString(values.GroupGroupRatio),
@@ -424,6 +476,8 @@ export function RatioSettingsCard({
 
       // Map form field names to API keys (most are 1:1, except GroupSpecialUsableGroup)
       const apiKeyMap: Record<string, string> = {
+        GroupModelPricing: 'billing_setting.group_model_pricing',
+        GroupModelPricingForce: 'billing_setting.group_model_pricing_force',
         GroupSpecialUsableGroup:
           'group_ratio_setting.group_special_usable_group',
       }
