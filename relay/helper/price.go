@@ -585,6 +585,12 @@ func HasPriceOrRatioEntry(name string) bool {
 	}
 }
 
+// ResolveBillingModelName exposes the same client-name fallback used by billing
+// to read-only pricing views. Channel model mappings never change this identity.
+func ResolveBillingModelName(origin string) string {
+	return resolveBillingModelName(origin)
+}
+
 func resolveBillingModelName(origin string) string {
 	var candidates []string
 	if !reasoning.ParseModelModifiers(origin).HasModifiers() {

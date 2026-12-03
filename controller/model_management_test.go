@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -154,6 +155,192 @@ func modelManagementRequest(t *testing.T, handler gin.HandlerFunc, method, path 
 		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), output), recorder.Body.String())
 	}
 	return recorder
+}
+
+func TestPricingCatalogPrivatePricesAreViewerScoped(t *testing.T) {
+	db := modelManagementDB(t, "sqlite", "")
+	require.NoError(t, db.AutoMigrate(&model.UserModelPrice{}, &model.UserModelImageQualityPrice{}, &model.ModelImageQualityPrice{}))
+	beforeGroups := setting.UserUsableGroups2JSONString()
+	beforeConfig := config.GlobalConfig.ExportAllConfigs()
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(beforeGroups))
+		config.UpdateConfigFromMap(config.GlobalConfig.Get("billing_setting"), map[string]string{
+			"group_model_pricing":       beforeConfig[billing_setting.GroupModelPricingOption],
+			"group_model_pricing_force": beforeConfig[billing_setting.GroupModelPricingForceOption],
+		})
+		model.InvalidatePricingCache()
+	})
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"Enforced","no-rule":"No rule"}`))
+	owner := model.User{Username: "catalog-owner", AffCode: "cat-owner", Group: "default", Role: common.RoleCommonUser, Status: common.UserStatusEnabled}
+	other := model.User{Username: "catalog-other", AffCode: "cat-other", Group: "default", Role: common.RoleCommonUser, Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&owner).Error)
+	require.NoError(t, db.Create(&other).Error)
+	channel := model.Channel{Name: "catalog-private-fixture", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled}
+	require.NoError(t, db.Create(&channel).Error)
+	names := []string{"catalog-image", "catalog-task", "catalog-quality", "catalog-zero", "catalog-disabled", "catalog-token", "catalog-dynamic", "catalog-image@reasoning:low", "catalog-grid-disabled", "gpt-image-2"}
+	for _, name := range names {
+		for _, group := range []string{"default", "vip", "no-rule"} {
+			require.NoError(t, db.Create(&model.Ability{Group: group, Model: name, ChannelId: channel.Id, Enabled: true}).Error)
+		}
+	}
+	for _, key := range []string{"catalog-alpha", "catalog-beta"} {
+		source := fmt.Sprintf(`
+export const meta={apiVersion:1,key:%q,name:%q,version:"1.0.0",author:{name:"Test"},models:["catalog-image"],fetchMode:"per_task",usageSchema:{image_count:{type:"number",unit:"count"}}};
+export function buildSubmitRequest(){return {};}
+export function parseSubmitResponse(){return {};}
+export function buildQueryRequest(){return {};}
+export function parseTaskResult(){return {};}`, key, key)
+		_, err := jsplugin.DefaultRegistry.Register(source, jsplugin.Options{})
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, jsplugin.DefaultRegistry.Unregister(key)) })
+	}
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"catalog-quality":0.06,"catalog-grid-disabled":0.06}`))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode":               `{"catalog-image":"tiered_expr","catalog-task":"tiered_expr","catalog-quality":"image_quality","catalog-zero":"tiered_expr","catalog-disabled":"tiered_expr","catalog-token":"tiered_expr","catalog-dynamic":"tiered_expr","catalog-grid-disabled":"image_quality"}`,
+		"billing_setting.billing_expr":               `{"catalog-image":"tier(\"image\",fixed(0.07))*image_count","catalog-task":"tier(\"base\",u(\"image_count\")*0.08)","catalog-zero":"tier(\"image\",fixed(0.09))*image_count","catalog-disabled":"tier(\"image\",fixed(0.09))*image_count","catalog-token":"tier(\"base\",p*2+c*8)","catalog-dynamic":"tier(\"image\",fixed(0.07))*image_count*(param(\"quality\")==\"high\"?2:1)"}`,
+		"billing_setting.plugin_billing_expr":        `{"catalog-alpha::catalog-image":"tier(\"base\",u(\"image_count\")*0.08)","catalog-beta::catalog-image":"tier(\"base\",u(\"image_count\")*0.09)"}`,
+		billing_setting.GroupModelPricingForceOption: `{"vip":true,"no-rule":true}`,
+		billing_setting.GroupModelPricingOption:      `{"default":{"catalog-image":{"unit":"image","expression":"tier(\"group_model\",fixed(0.3))*image_count","enabled":true}},"vip":{"catalog-image":{"unit":"image","expression":"tier(\"group_model\",fixed(0.2))*image_count","enabled":true}}}`,
+	}))
+	for _, name := range []string{"catalog-image", "catalog-task", "catalog-quality", "catalog-grid-disabled"} {
+		require.NoError(t, model.SaveUnifiedUserImagePrice(owner.Id, name, 0.01, true))
+	}
+	require.NoError(t, model.UpsertUserModelPrice(other.Id, "catalog-image", 0.025, true))
+	require.NoError(t, model.UpsertUserModelPrice(owner.Id, "catalog-zero", 0, true))
+	require.NoError(t, model.UpsertUserModelPrice(owner.Id, "catalog-disabled", 0.01, false))
+	for _, name := range []string{"catalog-token", "catalog-dynamic"} {
+		require.NoError(t, model.UpsertUserModelPrice(owner.Id, name, 0.01, true))
+	}
+	require.NoError(t, db.Model(&model.UserModelImageQualityPrice{}).Where("user_id = ? AND model_name = ? AND quality = ? AND resolution = ?", owner.Id, "catalog-grid-disabled", "high", "4k").Update("enabled", false).Error)
+	var publicGrid []model.ImageQualityPriceItem
+	for _, quality := range []string{"low", "medium", "high"} {
+		for _, resolution := range []string{"1k", "2k", "4k"} {
+			publicGrid = append(publicGrid, model.ImageQualityPriceItem{Quality: quality, Resolution: resolution, Price: 0.06, Enabled: true})
+		}
+	}
+	require.NoError(t, model.SaveModelImageQualityPrices("catalog-quality", publicGrid, true))
+	require.NoError(t, model.SaveModelImageQualityPrices("gpt-image-2", publicGrid, true))
+	require.NoError(t, model.UpsertUserModelPrice(owner.Id, "gpt-image-2", 0.01, true))
+	model.RefreshPricing()
+	cached := model.GetPricing()
+	cachedJSON, err := common.Marshal(cached)
+	require.NoError(t, err)
+	privateQueries := 0
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register("private_catalog_query_count", func(tx *gorm.DB) {
+		if tx.Statement.Table == "user_model_prices" || tx.Statement.Table == "user_model_image_quality_prices" {
+			privateQueries++
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, db.Callback().Query().Remove("private_catalog_query_count")) })
+	read := func(userID int) (map[string]model.Pricing, *httptest.ResponseRecorder) {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/pricing?user_id="+strconv.Itoa(owner.Id), nil)
+		ctx.Request.Header.Set("New-Api-User", strconv.Itoa(owner.Id))
+		if userID > 0 {
+			ctx.Set("id", userID)
+		}
+		before := privateQueries
+		GetPricing(ctx)
+		var response struct {
+			Success bool            `json:"success"`
+			Data    []model.Pricing `json:"data"`
+		}
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		require.True(t, response.Success, recorder.Body.String())
+		assert.Equal(t, "Cookie, Authorization", recorder.Header().Get("Vary"))
+		if userID > 0 {
+			assert.Equal(t, "private, no-store", recorder.Header().Get("Cache-Control"))
+			assert.Equal(t, 2, privateQueries-before, "all private prices must be loaded in two bulk queries, regardless of model count")
+		} else {
+			assert.Empty(t, recorder.Header().Get("Cache-Control"))
+			assert.Equal(t, before, privateQueries)
+		}
+		rows := make(map[string]model.Pricing, len(response.Data))
+		for _, row := range response.Data {
+			rows[row.ModelName] = row
+		}
+		return rows, recorder
+	}
+	personal, _ := read(owner.Id)
+	for _, name := range []string{"catalog-image", "catalog-task", "catalog-quality", "catalog-image@reasoning:low"} {
+		row, exists := personal[name]
+		require.True(t, exists, name)
+		assert.Equal(t, 0.01, row.ModelPrice, name)
+		assert.False(t, row.ImageQualityPricingEnabled, name)
+		assert.Empty(t, row.ImageQualityPrices, name)
+		price, _, allowed := model.PrivateModelUnitPrice(row)
+		assert.True(t, allowed, name)
+		assert.Equal(t, 0.01, price, name)
+	}
+	require.Len(t, personal["catalog-image"].BillingPluginVariants, 2)
+	for _, variant := range personal["catalog-image"].BillingPluginVariants {
+		price, ok := billingexpr.ImageUnitPrice(variant.BillingExpr, true)
+		assert.True(t, ok)
+		assert.Equal(t, 0.01, price)
+	}
+	assert.NotContains(t, personal["catalog-image"].GroupModelPricing, "default", "private price outranks a nonforced group rule")
+	assert.Contains(t, personal["catalog-image"].GroupModelPricing, "vip", "enforced group price remains independently selectable")
+	assert.Equal(t, map[string]bool{"vip": true}, personal["catalog-image"].GroupModelPricingForce)
+	assert.NotContains(t, personal["catalog-image"].GroupModelPricing, "no-rule", "force alone cannot invent a rule")
+	zero, ok := billingexpr.ImageUnitPrice(personal["catalog-zero"].BillingExpr, false)
+	assert.True(t, ok)
+	assert.Zero(t, zero, "an enabled zero private price must remain free")
+	assert.Equal(t, `tier("image",fixed(0.09))*image_count`, personal["catalog-disabled"].BillingExpr)
+	assert.Equal(t, `tier("base",p*2+c*8)`, personal["catalog-token"].BillingExpr)
+	assert.Equal(t, `tier("image",fixed(0.07))*image_count*(param("quality")=="high"?2:1)`, personal["catalog-dynamic"].BillingExpr)
+	assert.True(t, personal["gpt-image-2"].ImageQualityPricingEnabled, "an implicit built-in expression must not move scalar private pricing above the public grid")
+	assert.Equal(t, 0.06, personal["gpt-image-2"].ImageQualityPrices[0].Price)
+	assert.Equal(t, billing_setting.BillingModeImageQuality, personal["catalog-grid-disabled"].BillingMode)
+	require.Len(t, personal["catalog-grid-disabled"].ImageQualityPrices, 9)
+	for _, cell := range personal["catalog-grid-disabled"].ImageQualityPrices {
+		if cell.Quality == "high" && cell.Resolution == "4k" {
+			assert.False(t, cell.Enabled)
+		}
+	}
+	otherPrices, _ := read(other.Id)
+	assert.Equal(t, 0.025, otherPrices["catalog-image"].ModelPrice)
+	otherTaskPrice, ok := billingexpr.ImageUnitPrice(otherPrices["catalog-task"].BillingExpr, true)
+	assert.True(t, ok)
+	assert.Equal(t, 0.08, otherTaskPrice)
+	anonymous, _ := read(0)
+	assert.Equal(t, `tier("image",fixed(0.07))*image_count`, anonymous["catalog-image"].BillingExpr, "a forged user header/query must not reveal a private price")
+	assert.Contains(t, anonymous["catalog-image"].GroupModelPricing, "default")
+	assert.Equal(t, 0.06, anonymous["catalog-quality"].ImageQualityPrices[0].Price)
+	// Under an image-priced group, a dynamic provider falls back to the
+	// group's unit while a flat provider preserves its unit. Both use the same
+	// private scalar there; outside the group, the dynamic expression stays intact.
+	mixed := model.Pricing{
+		ModelName: "catalog-image", BillingMode: billing_setting.BillingModeTieredExpr,
+		BillingExpr: `tier("image",fixed(0.07))*image_count`,
+		BillingPluginVariants: []model.PricingPluginVariant{
+			{BillingMode: billing_setting.BillingModeTieredExpr, BillingExpr: `tier("base",u("image_count")*0.08)`},
+			{BillingMode: billing_setting.BillingModeTieredExpr, BillingExpr: `tier("base",u("image_count")*0.08)*(param("quality")=="high"?2:1)`},
+		},
+		GroupModelPricing:      personal["catalog-image"].GroupModelPricing,
+		GroupModelPricingForce: personal["catalog-image"].GroupModelPricingForce,
+	}
+	mixed.GroupModelPricing = map[string]billing_setting.GroupModelPricingRule{
+		"default": {Unit: "image", Expression: `tier("group_model",fixed(0.3))*image_count`, Enabled: true},
+		"vip":     personal["catalog-image"].GroupModelPricing["vip"],
+	}
+	mixedBefore, err := common.Marshal(mixed)
+	require.NoError(t, err)
+	mixedPrices, err := withUserModelPricing([]model.Pricing{mixed}, owner.Id)
+	require.NoError(t, err)
+	groupPrivate, ok := billingexpr.ImageUnitPrice(mixedPrices[0].GroupModelPricing["default"].Expression, false)
+	assert.True(t, ok)
+	assert.Equal(t, 0.01, groupPrivate)
+	assert.Equal(t, mixed.BillingPluginVariants[1].BillingExpr, mixedPrices[0].BillingPluginVariants[1].BillingExpr, "a dynamic public provider must not be flattened outside the group")
+	assert.Equal(t, mixed.GroupModelPricing["vip"], mixedPrices[0].GroupModelPricing["vip"])
+	mixedAfter, err := common.Marshal(mixed)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(mixedBefore), string(mixedAfter), "group maps and provider slices must be response-owned before modification")
+	after, err := common.Marshal(model.GetPricing())
+	require.NoError(t, err)
+	assert.JSONEq(t, string(cachedJSON), string(after), "personalized expressions, grids and provider variants must not mutate the shared catalog")
 }
 
 func TestUserPrivatePricingIncludesImageAndVideoUnitExpressions(t *testing.T) {
